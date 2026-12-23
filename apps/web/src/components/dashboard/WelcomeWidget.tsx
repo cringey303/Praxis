@@ -48,7 +48,7 @@ export function WelcomeWidget({ user }: WelcomeWidgetProps) {
                     setAnnouncement(data);
                 }
             } catch (error) {
-                console.error('Failed to fetch announcement');
+                console.error('Failed to fetch announcement', error);
             }
         };
 
@@ -75,7 +75,7 @@ export function WelcomeWidget({ user }: WelcomeWidgetProps) {
                     setTotalAnnouncements(countData.total);
                 }
             } catch (error) {
-                console.error('Failed to fetch past announcements or count');
+                console.error('Failed to fetch past announcements or count', error);
             }
         };
 

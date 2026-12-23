@@ -1,5 +1,8 @@
 use axum::{
-    http::{header, Method},
+    extract::{DefaultBodyLimit, Request},
+    http::{header, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Router,
 };
@@ -8,15 +11,17 @@ use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use time::Duration;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
-use tower_sessions::{cookie::SameSite, Expiry, SessionManagerLayer};
+use tower_sessions::{cookie::SameSite, Expiry, ExpiredDeletion, SessionManagerLayer};
 use tower_sessions_sqlx_store::PostgresStore;
 
 mod admin;
 mod announcements;
 mod applications;
 mod auth;
+mod config;
 mod feed;
 mod geoip;
+mod oauth;
 mod passkey;
 mod posts;
 mod projects;
@@ -25,6 +30,7 @@ mod session;
 mod totp;
 mod upload;
 mod user;
+mod validate;
 
 #[tokio::main]
 async fn main() {
@@ -66,33 +72,35 @@ async fn main() {
         .await
         .expect("Failed to migrate session store");
 
-    // Secure cookie setting: Use true in production (requires HTTPS), false in dev
-    let is_production = std::env::var("RAILWAY_ENVIRONMENT").is_ok()
-        || std::env::var("RAILWAY_PUBLIC_DOMAIN").is_ok();
-
-    // If we use SameSite::None, we MUST use Secure=true, otherwise browsers reject it.
-    // So we force secure=true in production.
-    let secure_cookies = is_production;
-    let same_site = if is_production {
-        SameSite::None
-    } else {
-        SameSite::Lax
-    };
+    // Clean up expired sessions on boot and twice a day. Deliberately infrequent so
+    // it doesn't keep a scale-to-zero database awake.
+    let cleanup_pool = pool.clone();
+    let cleanup_store = session_store.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(12 * 60 * 60));
+        loop {
+            interval.tick().await;
+            if let Err(e) = cleanup_store.delete_expired().await {
+                tracing::error!("Failed to delete expired sessions: {}", e);
+            }
+            if let Err(e) = session::delete_expired(&cleanup_pool).await {
+                tracing::error!("Failed to delete expired session records: {}", e);
+            }
+        }
+    });
 
     let session_layer = SessionManagerLayer::new(session_store)
-        .with_secure(secure_cookies)
-        .with_same_site(same_site)
+        .with_secure(config::secure_cookies())
+        // The browser only talks to the API through the frontend's /api proxy, so
+        // cookies are first-party. Lax still allows the OAuth redirects back to us.
+        .with_same_site(SameSite::Lax)
         .with_expiry(Expiry::OnInactivity(Duration::days(1)));
 
     // CORS Setup: Allow Frontend URL(s)
-    let frontend_urls_env =
-        std::env::var("FRONTEND_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
-
-    let frontend_urls: Vec<_> = frontend_urls_env
-        .split(',')
+    let frontend_urls: Vec<_> = config::frontend_urls()
+        .iter()
         .map(|url| {
-            url.trim()
-                .parse::<axum::http::HeaderValue>()
+            url.parse::<axum::http::HeaderValue>()
                 .expect("Invalid FRONTEND_URL")
         })
         .collect();
@@ -116,10 +124,10 @@ async fn main() {
         .route("/auth/forgot-password", post(auth::forgot_password))
         .route("/auth/reset-password", post(auth::reset_password))
         // OAuth
-        .route("/auth/google", get(auth::google_login))
-        .route("/auth/google/callback", get(auth::google_callback))
-        .route("/auth/github", get(auth::github_login))
-        .route("/auth/github/callback", get(auth::github_callback))
+        .route("/auth/google", get(oauth::google_login))
+        .route("/auth/google/callback", get(oauth::google_callback))
+        .route("/auth/github", get(oauth::github_login))
+        .route("/auth/github/callback", get(oauth::github_callback))
         .route("/auth/logout", post(auth::logout))
         // Linked Accounts
         .route("/auth/linked-accounts", get(auth::list_linked_accounts))
@@ -149,7 +157,11 @@ async fn main() {
         .route("/user/all", get(user::get_all))
         .route("/user/test", post(user::create_test_user))
         .route("/user/:id", axum::routing::delete(user::delete_user))
-        .route("/upload", post(upload::upload_image))
+        .route(
+            "/upload",
+            // axum caps bodies at 2MB unless told otherwise
+            post(upload::upload_image).layer(DefaultBodyLimit::max(upload::MAX_UPLOAD_BYTES)),
+        )
         .route("/geoip/:ip", get(geoip::get_geoip))
         .route("/announcement", get(announcements::get_latest))
         .route("/announcement", post(announcements::create))
@@ -196,8 +208,9 @@ async fn main() {
         .layer(session_layer)
         .layer(cors)
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
-            10 * 1024 * 1024,
-        )) // 10MB limit
+            upload::MAX_UPLOAD_BYTES,
+        ))
+        .layer(middleware::from_fn(hide_internal_errors))
         .layer(TraceLayer::new_for_http())
         .with_state(pool);
 
@@ -227,6 +240,25 @@ async fn main() {
     )
     .await
     .unwrap();
+}
+
+/// Handlers put the raw error in 500 responses. Log it, but don't show database
+/// internals to the client.
+async fn hide_internal_errors(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let res = next.run(req).await;
+    if res.status() != StatusCode::INTERNAL_SERVER_ERROR {
+        return res;
+    }
+    let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    tracing::error!("500 on {}: {}", path, String::from_utf8_lossy(&body));
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Something went wrong. Please try again.",
+    )
+        .into_response()
 }
 
 async fn root() -> &'static str {

@@ -47,7 +47,7 @@ pub struct SecurityAnalytics {
     pub password_resets_7d: i64,
 }
 
-async fn require_admin(session: &Session, pool: &PgPool) -> Result<Uuid, (StatusCode, String)> {
+pub async fn require_admin(session: &Session, pool: &PgPool) -> Result<Uuid, (StatusCode, String)> {
     let user_id: Uuid = match session.get("user_id").await {
         Ok(Some(id)) => id,
         Ok(None) => return Err((StatusCode::UNAUTHORIZED, "Not logged in".to_string())),
@@ -218,12 +218,7 @@ pub async fn reset_user_password(
     let admin_user_id = require_admin(&session, &pool).await?;
 
     // 3. Validate new password
-    if payload.new_password.len() < 6 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Password must be at least 6 characters".to_string(),
-        ));
-    }
+    crate::validate::password(&payload.new_password).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     // 4. Hash new password
     let salt = SaltString::generate(&mut OsRng);
@@ -268,7 +263,14 @@ pub async fn reset_user_password(
         ));
     }
 
-    // 6. Log the action (verify logging works)
+    // Resetting your own password shouldn't log you out of the admin page
+    let keep = session
+        .id()
+        .filter(|_| admin_user_id == target_user_id)
+        .map(|id| id.to_string());
+    crate::session::revoke_sessions(&pool, target_user_id, keep).await?;
+
+    // 6. Log the action
     tracing::info!(
         "Admin {} reset password for user {}",
         admin_user_id,

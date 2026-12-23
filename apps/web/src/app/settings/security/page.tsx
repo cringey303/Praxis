@@ -159,7 +159,7 @@ export default function SecurityPage() {
         }
         try {
             // Use our backend proxy to avoid mixed content (HTTPS -> HTTP) errors
-            const res = await fetch(`${API_URL}/geoip/${ip}`);
+            const res = await fetch(`${API_URL}/geoip/${ip}`, { credentials: 'include' });
             if (res.ok) {
                 const data = await res.json();
                 if (data.status === 'success' && data.city) {
@@ -218,6 +218,7 @@ export default function SecurityPage() {
     }, []);
 
     useEffect(() => {
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- state is only set after the fetch resolves
         fetchUser();
         fetchPasskeys();
         fetchTotpStatus();
@@ -229,8 +230,13 @@ export default function SecurityPage() {
     useEffect(() => {
         const params = new URLSearchParams(window.location.search);
         const error = params.get('error');
-        if (error === 'already_linked') {
-            showToast('This account is already linked to another user.', 'error');
+        if (error) {
+            const messages: Record<string, string> = {
+                already_linked: 'This account is already linked to another user.',
+                oauth_cancelled: 'Linking was cancelled.',
+                oauth_no_email: 'That account has no verified email address.',
+            };
+            showToast(messages[error] ?? 'Could not link the account. Please try again.', 'error');
             window.history.replaceState({}, '', window.location.pathname);
         }
     }, [showToast]);
@@ -263,7 +269,7 @@ export default function SecurityPage() {
     };
 
     const handleConnectAccount = (provider: string) => {
-        window.location.href = `${API_URL}/auth/${provider}`;
+        window.location.assign(`${API_URL}/auth/${provider}`);
     };
     const validatePassword = () => {
         const newErrors = {
@@ -622,29 +628,6 @@ export default function SecurityPage() {
             showToast('Invalid code. Please try again.', 'error');
         } finally {
             setSettingUpTotp(false);
-        }
-    };
-
-    const handleResendVerification = async () => {
-        if (!user?.email) return;
-
-        try {
-            const res = await fetch(`${API_URL}/auth/resend-verification`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
-                body: JSON.stringify({ email: user.email }),
-            });
-
-            const text = await res.text();
-            if (res.ok) {
-                showToast('Verification email sent!', 'success');
-            } else {
-                showToast(text || 'Failed to send email', 'error');
-            }
-        } catch (err) {
-            console.error(err);
-            showToast('An error occurred', 'error');
         }
     };
 
@@ -1150,7 +1133,7 @@ export default function SecurityPage() {
                                     <div className="flex items-center gap-3">
                                         <div>
                                             <h2 className="text-lg font-semibold">Active Sessions</h2>
-                                            <p className="text-sm text-muted-foreground">Manage devices where you're logged in.</p>
+                                            <p className="text-sm text-muted-foreground">Manage devices where you&apos;re logged in.</p>
                                         </div>
                                     </div>
 
@@ -1341,7 +1324,7 @@ export default function SecurityPage() {
                                 Copy Codes
                             </Button>
                             <Button onClick={() => setShowBackupCodes(false)}>
-                                I've Saved Them
+                                I&apos;ve Saved Them
                             </Button>
                         </div>
                     </Card>

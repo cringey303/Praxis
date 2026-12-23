@@ -23,8 +23,95 @@ pub struct ActiveSession {
     pub is_current: Option<bool>, // Computed field for UI
 }
 
+/// Log a user in. The session id is rotated so an id planted before login can't be
+/// reused afterwards (session fixation).
+pub async fn log_in(
+    pool: &PgPool,
+    session: &Session,
+    user_id: Uuid,
+    headers: &HeaderMap,
+    addr: SocketAddr,
+) -> Result<(), (StatusCode, String)> {
+    let internal = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
+
+    if let Some(old_id) = session.id() {
+        forget_session(pool, &old_id.to_string()).await?;
+    }
+    session.cycle_id().await.map_err(|e| internal(e.to_string()))?;
+    session
+        .insert("user_id", user_id)
+        .await
+        .map_err(|e| internal(e.to_string()))?;
+    session.save().await.map_err(|e| internal(e.to_string()))?;
+
+    if let Some(session_id) = session.id() {
+        create_session(
+            pool,
+            user_id,
+            session_id.to_string(),
+            headers,
+            Some(addr.ip().to_string()),
+            Utc::now() + chrono::Duration::hours(24),
+        )
+        .await
+        .map_err(internal)?;
+    }
+    Ok(())
+}
+
+/// Drop the tracking row for a session that is ending.
+pub async fn forget_session(pool: &PgPool, session_id: &str) -> Result<(), (StatusCode, String)> {
+    sqlx::query!(
+        "DELETE FROM active_sessions WHERE session_id = $1",
+        session_id
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(())
+}
+
+/// Log a user out everywhere, optionally keeping one session alive.
+pub async fn revoke_sessions(
+    pool: &PgPool,
+    user_id: Uuid,
+    keep: Option<String>,
+) -> Result<(), (StatusCode, String)> {
+    let internal = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+
+    let revoked = sqlx::query_scalar!(
+        r#"
+        DELETE FROM active_sessions
+        WHERE user_id = $1 AND ($2::text IS NULL OR session_id != $2)
+        RETURNING session_id
+        "#,
+        user_id,
+        keep
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(internal)?;
+
+    sqlx::query!(
+        "DELETE FROM tower_sessions.session WHERE id = ANY($1)",
+        &revoked
+    )
+    .execute(pool)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
+
+/// Remove tracking rows for sessions that have expired.
+pub async fn delete_expired(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query!("DELETE FROM active_sessions WHERE expires_at < NOW()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 // Internal helper to create a session record
-pub async fn create_session(
+async fn create_session(
     pool: &PgPool,
     user_id: Uuid,
     session_id: String,
@@ -52,30 +139,6 @@ pub async fn create_session(
         ip_address,
         user_agent
     );
-
-    // Delete existing sessions from the exact same physical browser/IP to prevent duplication
-    sqlx::query!(
-        r#"
-        DELETE FROM active_sessions
-        WHERE user_id = $1
-          AND COALESCE(user_agent, '') = COALESCE($2, '')
-          AND COALESCE(ip_address, '') = COALESCE($3, '')
-          AND session_id != $4
-        "#,
-        user_id,
-        user_agent,
-        ip_address,
-        session_id
-    )
-    .execute(pool)
-    .await
-    .map_err(|e| {
-        tracing::error!(
-            "Failed to clean up old active_sessions duplicated entries: {}",
-            e
-        );
-        e.to_string()
-    })?;
 
     sqlx::query!(
         r#"
@@ -135,7 +198,7 @@ pub async fn list_sessions(
             last_active_at, expires_at, created_at,
             (session_id = $2) as "is_current?" 
         FROM active_sessions 
-        WHERE user_id = $1 
+        WHERE user_id = $1 AND expires_at > NOW()
         ORDER BY last_active_at DESC
         "#,
         user_id,
@@ -180,7 +243,7 @@ pub async fn list_sessions(
                 last_active_at, expires_at, created_at,
                 (session_id = $2) as "is_current?" 
             FROM active_sessions 
-            WHERE user_id = $1 
+            WHERE user_id = $1 AND expires_at > NOW()
             ORDER BY last_active_at DESC
             "#,
             user_id,
@@ -252,35 +315,7 @@ pub async fn revoke_all_other_sessions(
         "Current session ID unknown".to_string(),
     ))?;
 
-    // 1. Get all other session IDs
-    let other_sessions = sqlx::query!(
-        "SELECT session_id FROM active_sessions WHERE user_id = $1 AND session_id != $2",
-        user_id,
-        current_session_id
-    )
-    .fetch_all(&pool)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // 2. Delete from active_sessions
-    sqlx::query!(
-        "DELETE FROM active_sessions WHERE user_id = $1 AND session_id != $2",
-        user_id,
-        current_session_id
-    )
-    .execute(&pool)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    for s in other_sessions {
-        sqlx::query!(
-            "DELETE FROM tower_sessions.session WHERE id = $1",
-            s.session_id
-        )
-        .execute(&pool)
-        .await
-        .ok(); // Ignore errors if already gone
-    }
+    revoke_sessions(&pool, user_id, Some(current_session_id)).await?;
 
     Ok(StatusCode::OK)
 }

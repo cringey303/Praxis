@@ -11,8 +11,9 @@ interface FloatingLabelTextareaProps extends TextareaHTMLAttributes<HTMLTextArea
 export const FloatingLabelTextarea = React.forwardRef<HTMLTextAreaElement, FloatingLabelTextareaProps>(
     ({ label, className, wrapperClassName, labelBg = 'bg-card', error, maxLength, value, id, ...props }, ref) => {
         const currentLength = typeof value === 'string' ? value.length : 0;
+        const generatedId = React.useId();
         // Generate a unique ID if not provided, to link label and textarea
-        const inputId = id || `floating-textarea-${label.replace(/\s+/g, '-').toLowerCase()}-${Math.random().toString(36).substr(2, 9)}`;
+        const inputId = id || generatedId;
 
         return (
             <div className={cn("w-full", wrapperClassName)}>

@@ -6,7 +6,6 @@ import { FloatingLabelInput } from "@/components/ui/FloatingLabelInput";
 import { Button } from '@/components/ui/button';
 import Link from 'next/link';
 import { Card } from '@/components/ui/card';
-import { Loader2 } from 'lucide-react';
 
 export default function SignupPage() {
     const router = useRouter();
@@ -27,10 +26,8 @@ export default function SignupPage() {
 
     // helper function that updates the form e.target.name with e.target.value
     const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-        let { name, value } = e.target;
-        if (name === 'username') {
-            value = value.toLowerCase();
-        }
+        const { name } = e.target;
+        const value = name === 'username' ? e.target.value.toLowerCase() : e.target.value;
         setFormData({ ...formData, [name]: value });
 
         // Password validation on change
@@ -87,8 +84,8 @@ export default function SignupPage() {
 
             setStatus({ error: false, msg: 'Account created! Redirecting...' }); // display success message
             setTimeout(() => router.push('/dashboard'), 1000); // redirect to home page in 1sec
-        } catch (err: any) {
-            setStatus({ error: true, msg: err.message }); // display error message
+        } catch (err: unknown) {
+            setStatus({ error: true, msg: err instanceof Error ? err.message : 'Signup failed' }); // display error message
         } finally {
             setLoading(false); // enable the submit button
         }

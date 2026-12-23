@@ -8,11 +8,10 @@ use aws_sdk_s3::{
 use std::env;
 
 /// Creates an S3 client configured for Cloudflare R2
-pub fn create_r2_client() -> Client {
-    let account_id = env::var("R2_ACCOUNT_ID").expect("R2_ACCOUNT_ID must be set");
-    let access_key_id = env::var("R2_ACCESS_KEY_ID").expect("R2_ACCESS_KEY_ID must be set");
-    let secret_access_key =
-        env::var("R2_SECRET_ACCESS_KEY").expect("R2_SECRET_ACCESS_KEY must be set");
+pub fn create_r2_client() -> Result<Client, env::VarError> {
+    let account_id = env::var("R2_ACCOUNT_ID")?;
+    let access_key_id = env::var("R2_ACCESS_KEY_ID")?;
+    let secret_access_key = env::var("R2_SECRET_ACCESS_KEY")?;
 
     let credentials = Credentials::new(
         access_key_id,
@@ -29,19 +28,17 @@ pub fn create_r2_client() -> Client {
         .credentials_provider(credentials)
         .build();
 
-    Client::from_conf(config)
+    Ok(Client::from_conf(config))
 }
 
-/// Uploads bytes to R2 and returns the public URL
+/// Uploads bytes to R2
 pub async fn upload_to_r2(
     client: &Client,
     bucket: &str,
     key: &str,
     data: Vec<u8>,
     content_type: &str,
-) -> Result<String, aws_sdk_s3::Error> {
-    let public_url = env::var("R2_PUBLIC_URL").expect("R2_PUBLIC_URL must be set");
-
+) -> Result<(), aws_sdk_s3::Error> {
     client
         .put_object()
         .bucket(bucket)
@@ -51,6 +48,5 @@ pub async fn upload_to_r2(
         .send()
         .await?;
 
-    // Return the public URL for the uploaded file
-    Ok(format!("{}/{}", public_url, key))
+    Ok(())
 }

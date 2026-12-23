@@ -13,8 +13,9 @@ export const FloatingLabelInput = React.forwardRef<HTMLInputElement, FloatingLab
         const [showPassword, setShowPassword] = React.useState(false);
         const isPassword = type === 'password';
         const currentLength = typeof value === 'string' ? value.length : 0;
+        const generatedId = React.useId();
         // Generate a unique ID if not provided, to link label and input
-        const inputId = id || `floating-input-${label.replace(/\s+/g, '-').toLowerCase()}-${Math.random().toString(36).substr(2, 9)}`;
+        const inputId = id || generatedId;
 
         const togglePassword = () => {
             setShowPassword((prev) => !prev);

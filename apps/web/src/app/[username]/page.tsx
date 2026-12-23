@@ -6,9 +6,8 @@ import Link from 'next/link';
 import { Calendar, MapPin, Link as LinkIcon, Share2, Edit3, MessageSquare, Briefcase, ChevronDown } from 'lucide-react';
 import { NavBar } from '@/components/dashboard/NavBar';
 import { useToast } from "@/components/ui/Toast";
-import { getProfileImageUrl, cn } from '@/lib/utils';
+import { getProfileImageUrl } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import { PostCard } from '@/components/dashboard/PostCard';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080';
@@ -74,6 +73,7 @@ export default function PublicProfilePage() {
     const [isLoggingOut, setIsLoggingOut] = useState(false);
     const [posts, setPosts] = useState<Post[]>([]);
     const [projects, setProjects] = useState<Project[]>([]);
+    const [showAllProjects, setShowAllProjects] = useState(false);
     const [visiblePostCount, setVisiblePostCount] = useState(5);
 
     useEffect(() => {
@@ -178,7 +178,7 @@ export default function PublicProfilePage() {
 
     const isOwnProfile = currentUser?.username === profile.username;
     const displayedPosts = posts.slice(0, visiblePostCount);
-    const displayedProjects = projects.slice(0, 4);
+    const displayedProjects = showAllProjects ? projects : projects.slice(0, 4);
     const hasMoreProjects = projects.length > 4;
 
     return (
@@ -327,12 +327,12 @@ export default function PublicProfilePage() {
                                     <div className="flex items-center justify-between mb-4">
                                         <h2 className="text-lg font-semibold">Projects</h2>
                                         {hasMoreProjects && (
-                                            <Link
-                                                href={`/${username}/projects`}
-                                                className="text-sm text-primary hover:underline"
+                                            <button
+                                                onClick={() => setShowAllProjects((v) => !v)}
+                                                className="text-sm text-primary hover:underline cursor-pointer"
                                             >
-                                                View all →
-                                            </Link>
+                                                {showAllProjects ? 'Show less' : 'View all'}
+                                            </button>
                                         )}
                                     </div>
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -403,7 +403,7 @@ export default function PublicProfilePage() {
                                         <div className="rounded-xl border border-border border-dashed p-12 flex flex-col items-center justify-center text-center text-muted-foreground bg-secondary/20">
                                             <h3 className="text-lg font-medium text-foreground">No posts yet</h3>
                                             <p className="text-sm max-w-sm mt-1">
-                                                {profile.display_name} hasn't published any content yet.
+                                                {profile.display_name} hasn&apos;t published any content yet.
                                             </p>
                                         </div>
                                     )}

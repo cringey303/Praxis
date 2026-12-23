@@ -125,7 +125,9 @@ Make User Admin (from your machine):
 ```bash
 DATABASE_URL="<production_postgres_url>" cargo run --bin make_admin -- <username>
 ```
-Get the production DATABASE_URL from Railway → Postgres service → Variables tab.
+Get the production DATABASE_URL from the Neon console (direct connection, not pooled).
+
+Hosting: website on Vercel, API on Fly.io, database on Neon, images on Cloudflare R2. Setup steps are in [docs/deploy-fly.md](docs/deploy-fly.md).
 
 # TO-DO
 Not comprehensive.

@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { useToast } from '../ui/Toast';
 import { FloatingLabelTextarea } from '../ui/FloatingLabelTextarea';
-import { ImagePlus, X, Loader2, Send, Briefcase } from 'lucide-react';
+import { ImagePlus, X, Loader2, Briefcase } from 'lucide-react';
 import Image from 'next/image';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -23,6 +23,7 @@ export function PostComposer({ onPostCreated }: PostComposerProps) {
 
     const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
+        e.target.value = ''; // so the same file can be picked again
         if (!file) return;
 
         // Validate file type

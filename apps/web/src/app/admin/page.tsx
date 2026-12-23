@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useCallback, useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { NavBar } from '@/components/dashboard/NavBar';
 import { useToast } from "@/components/ui/Toast";
@@ -68,6 +68,66 @@ export default function AdminPage() {
     const [showResetDialog, setShowResetDialog] = useState(false);
     const [selectedUser, setSelectedUser] = useState<UserProfile | null>(null);
 
+    const fetchUsers = useCallback(async () => {
+        setLoadingUsers(true);
+        try {
+            const res = await fetch(`${API_URL}/user/all`, {
+                credentials: 'include',
+            });
+            if (res.ok) {
+                const data = await res.json();
+                setUsers(data);
+            } else {
+                showToast('Failed to load users', 'error');
+            }
+        } catch (err) {
+            console.error(err);
+            showToast('Failed to load users', 'error');
+        } finally {
+            setLoadingUsers(false);
+        }
+    }, [showToast]);
+
+    const fetchAuditLogs = useCallback(async () => {
+        setLoadingLogs(true);
+        try {
+            const res = await fetch(`${API_URL}/admin/audit-logs?limit=150`, {
+                credentials: 'include',
+            });
+            if (res.ok) {
+                const data = await res.json();
+                setLogs(data);
+            } else {
+                showToast('Failed to load audit log', 'error');
+            }
+        } catch (err) {
+            console.error(err);
+            showToast('Failed to load audit log', 'error');
+        } finally {
+            setLoadingLogs(false);
+        }
+    }, [showToast]);
+
+    const fetchAnalytics = useCallback(async () => {
+        setLoadingAnalytics(true);
+        try {
+            const res = await fetch(`${API_URL}/admin/security-analytics`, {
+                credentials: 'include',
+            });
+            if (res.ok) {
+                const data = await res.json();
+                setAnalytics(data);
+            } else {
+                showToast('Failed to load security analytics', 'error');
+            }
+        } catch (err) {
+            console.error(err);
+            showToast('Failed to load security analytics', 'error');
+        } finally {
+            setLoadingAnalytics(false);
+        }
+    }, [showToast]);
+
     // Check if user is admin
     useEffect(() => {
         const checkAdmin = async () => {
@@ -98,67 +158,7 @@ export default function AdminPage() {
         };
 
         checkAdmin();
-    }, [router, showToast]);
-
-    const fetchUsers = async () => {
-        setLoadingUsers(true);
-        try {
-            const res = await fetch(`${API_URL}/user/all`, {
-                credentials: 'include',
-            });
-            if (res.ok) {
-                const data = await res.json();
-                setUsers(data);
-            } else {
-                showToast('Failed to load users', 'error');
-            }
-        } catch (err) {
-            console.error(err);
-            showToast('Failed to load users', 'error');
-        } finally {
-            setLoadingUsers(false);
-        }
-    };
-
-    const fetchAuditLogs = async () => {
-        setLoadingLogs(true);
-        try {
-            const res = await fetch(`${API_URL}/admin/audit-logs?limit=150`, {
-                credentials: 'include',
-            });
-            if (res.ok) {
-                const data = await res.json();
-                setLogs(data);
-            } else {
-                showToast('Failed to load audit log', 'error');
-            }
-        } catch (err) {
-            console.error(err);
-            showToast('Failed to load audit log', 'error');
-        } finally {
-            setLoadingLogs(false);
-        }
-    };
-
-    const fetchAnalytics = async () => {
-        setLoadingAnalytics(true);
-        try {
-            const res = await fetch(`${API_URL}/admin/security-analytics`, {
-                credentials: 'include',
-            });
-            if (res.ok) {
-                const data = await res.json();
-                setAnalytics(data);
-            } else {
-                showToast('Failed to load security analytics', 'error');
-            }
-        } catch (err) {
-            console.error(err);
-            showToast('Failed to load security analytics', 'error');
-        } finally {
-            setLoadingAnalytics(false);
-        }
-    };
+    }, [router, showToast, fetchUsers, fetchAuditLogs, fetchAnalytics]);
 
     const handleResetPassword = async () => {
         if (!selectedUser || !newPassword) return;
@@ -346,7 +346,7 @@ export default function AdminPage() {
                                             ) : filteredUsers.length === 0 ? (
                                                 <tr>
                                                     <td colSpan={5} className="px-4 py-8 text-center text-muted-foreground">
-                                                        No users found matching "{searchTerm}"
+                                                        No users found matching &quot;{searchTerm}&quot;
                                                     </td>
                                                 </tr>
                                             ) : (

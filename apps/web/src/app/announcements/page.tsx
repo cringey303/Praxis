@@ -41,7 +41,7 @@ export default function AnnouncementsPage() {
                     setUser(data);
                 }
             } catch (error) {
-                console.error('Failed to fetch user');
+                console.error('Failed to fetch user', error);
             }
         };
 
@@ -53,7 +53,7 @@ export default function AnnouncementsPage() {
                     setAnnouncements(data);
                 }
             } catch (error) {
-                console.error('Failed to fetch announcements');
+                console.error('Failed to fetch announcements', error);
             } finally {
                 setLoading(false);
             }

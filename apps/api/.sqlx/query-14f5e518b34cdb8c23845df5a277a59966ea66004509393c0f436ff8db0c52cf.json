@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT user_id FROM oauth_connections WHERE provider = 'github' AND provider_id = $1",
+  "query": "SELECT user_id FROM local_auths WHERE LOWER(email) = $1",
   "describe": {
     "columns": [
       {
@@ -15,8 +15,8 @@
       ]
     },
     "nullable": [
-      true
+      false
     ]
   },
-  "hash": "397dc9e9c6b6e0ca7136ec30877e0a2d8461949b78c78d61eca106af5050276f"
+  "hash": "14f5e518b34cdb8c23845df5a277a59966ea66004509393c0f436ff8db0c52cf"
 }

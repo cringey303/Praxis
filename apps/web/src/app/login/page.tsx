@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, FormEvent } from 'react';
+import { useEffect, useState, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { FloatingLabelInput } from "@/components/ui/FloatingLabelInput";
 import { useToast } from "@/components/ui/Toast";
@@ -11,6 +11,13 @@ import Link from 'next/link';
 import { Card } from '@/components/ui/card';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080';
+
+const OAUTH_ERRORS: Record<string, string> = {
+    oauth_cancelled: 'Sign-in was cancelled.',
+    oauth_expired: 'That sign-in attempt expired. Please try again.',
+    oauth_no_email: 'That account has no verified email address.',
+    email_unverified: 'An account with this email already exists but was never verified. Reset your password to claim it, then try again.',
+};
 
 export default function LoginPage() {
     const router = useRouter();
@@ -27,10 +34,20 @@ export default function LoginPage() {
     // 2FA state
     const [requires2FA, setRequires2FA] = useState(false);
     const [totpCode, setTotpCode] = useState('');
+    // Authenticator codes are 6 digits, backup codes are 8 letters/digits
+    const isValidCode = /^(\d{6}|[A-Z0-9]{8})$/.test(totpCode);
     const [verifying2FA, setVerifying2FA] = useState(false);
 
     // Passkey state
     const [authenticatingPasskey, setAuthenticatingPasskey] = useState(false);
+
+    // Show errors from the Google/GitHub redirect
+    useEffect(() => {
+        const error = new URLSearchParams(window.location.search).get('error');
+        if (!error) return;
+        showToast(OAUTH_ERRORS[error] ?? 'Sign-in failed. Please try again.', 'error');
+        window.history.replaceState({}, '', window.location.pathname);
+    }, [showToast]);
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         setFormData({ ...formData, [e.target.name]: e.target.value });
@@ -91,8 +108,8 @@ export default function LoginPage() {
     const handleVerify2FA = async (e: FormEvent) => {
         e.preventDefault();
 
-        if (!totpCode || totpCode.length !== 6) {
-            showToast('Please enter a valid 6-digit code.', 'error');
+        if (!isValidCode) {
+            showToast('Please enter a 6-digit code or an 8-character backup code.', 'error');
             return;
         }
 
@@ -107,13 +124,13 @@ export default function LoginPage() {
             });
 
             if (!res.ok) {
-                throw new Error('Invalid code');
+                throw new Error(res.status === 401 ? 'Invalid code. Please try again.' : await res.text());
             }
 
             showToast('Login successful! Redirecting...', 'success');
             setTimeout(() => router.push('/dashboard'), 1500);
         } catch (err) {
-            showToast('Invalid code. Please try again.', 'error');
+            showToast(err instanceof Error && err.message ? err.message : 'Verification failed', 'error');
             setTotpCode('');
         } finally {
             setVerifying2FA(false);
@@ -192,17 +209,19 @@ export default function LoginPage() {
                             <input
                                 type="text"
                                 value={totpCode}
-                                onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                                onChange={(e) => setTotpCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8))}
                                 placeholder="000000"
                                 className="w-full px-4 py-3 bg-secondary border border-border rounded-lg text-center text-2xl font-mono tracking-[0.5em] focus:outline-none focus:ring-2 focus:ring-primary"
-                                maxLength={6}
+                                maxLength={8}
+                                autoComplete="one-time-code"
+                                aria-label="Authentication code"
                                 autoFocus
                             />
                         </div>
 
                         <Button
                             type="submit"
-                            disabled={verifying2FA || totpCode.length !== 6}
+                            disabled={verifying2FA || !isValidCode}
                             className="w-full gap-2"
                         >
                             {verifying2FA && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -338,7 +357,7 @@ export default function LoginPage() {
                 </div>
 
                 <div className="text-center text-sm text-muted-foreground">
-                    Don't have an account?{' '}
+                    Don&apos;t have an account?{' '}
                     <Link href="/signup" className="underline hover:text-primary/90">
                         Sign up
                     </Link>

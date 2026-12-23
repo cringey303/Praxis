@@ -54,6 +54,7 @@ export function FeedWidget({ user }: FeedWidgetProps) {
     }, [filter]);
 
     useEffect(() => {
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- show the spinner while refetching
         fetchFeed();
     }, [fetchFeed]);
 
