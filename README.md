@@ -2,8 +2,6 @@
 _**Please submit an issue if you find a bug!!**_
 Check it out at [https://joinpraxis.me](https://joinpraxis.me)
 
-***Main page currently down because I didn't want to pay Railway fees***
-
 (WIP)
 
 A students-first social network where students discover and collaborate on projects; creating real work rather than focusing on connections.

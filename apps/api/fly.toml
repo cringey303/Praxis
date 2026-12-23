@@ -17,6 +17,8 @@ primary_region = "iad"
   GOOGLE_REDIRECT_URL = "https://www.joinpraxis.me/api/auth/google/callback"
   GITHUB_REDIRECT_URL = "https://www.joinpraxis.me/api/auth/github/callback"
   WEBAUTHN_RP_ORIGIN = "https://www.joinpraxis.me"
+  # Existing passkeys are tied to this. Changing it breaks them.
+  WEBAUTHN_RP_ID = "joinpraxis.me"
 
 [http_service]
   internal_port = 8080

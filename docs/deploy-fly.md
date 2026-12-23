@@ -75,8 +75,7 @@ RESEND_API_KEY=
   GitHub OAuth app only has one callback URL, so production needs its own.
 - Don't add `FRONTEND_URL` or the `*_REDIRECT_URL`s from `.env`. Those point at
   localhost, and a secret overrides the right value in `fly.toml`.
-- If Railway had `WEBAUTHN_RP_ID` or `MAIL_FROM` set, copy them too. A different
-  `WEBAUTHN_RP_ID` breaks existing passkeys.
+- Don't change `WEBAUTHN_RP_ID` in `fly.toml`: it breaks existing passkeys.
 
 ```bash
 fly secrets import --stage < fly-secrets.env
