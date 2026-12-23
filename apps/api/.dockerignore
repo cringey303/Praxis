@@ -1,0 +1,5 @@
+target
+uploads
+.env
+*.env
+fly.toml

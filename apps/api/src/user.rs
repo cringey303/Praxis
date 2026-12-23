@@ -1,4 +1,4 @@
-use crate::auth::RESERVED_USERNAMES;
+use crate::{config, validate};
 use axum::{
     extract::{Json, Path, State},
     http::StatusCode,
@@ -93,10 +93,8 @@ pub struct UpdateProfileRequest {
 
 pub async fn get_me(
     State(pool): State<PgPool>,
-    headers: axum::http::HeaderMap,
     session: Session,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    tracing::info!("get_me: Headers: {:?}", headers);
     // 1. Get user_id from session
     let user_id: Uuid = match session.get("user_id").await {
         Ok(Some(id)) => id,
@@ -160,11 +158,8 @@ pub async fn get_me(
 pub async fn update_profile(
     State(pool): State<PgPool>,
     session: Session,
-    headers: axum::http::HeaderMap,
     Json(payload): Json<UpdateProfileRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    tracing::info!("update_profile: Headers: {:?}", headers);
-    tracing::info!("update_profile: Payload: {:?}", payload);
     // 1. Get user_id from session
     let user_id: Uuid = match session.get("user_id").await {
         Ok(Some(id)) => id,
@@ -176,13 +171,40 @@ pub async fn update_profile(
     // For simplicity, we can do separate updates or a COALESCE.
     // However, if username is changing, we must check uniqueness.
 
-    let safe_username = payload.username.clone().map(|u| u.to_lowercase());
+    let bad_request = |e| (StatusCode::BAD_REQUEST, e);
+    let current = sqlx::query!(
+        r#"SELECT username, avatar_url, banner_url, avatar_original_url, banner_original_url
+           FROM users WHERE id = $1"#,
+        user_id
+    )
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .ok_or((StatusCode::NOT_FOUND, "User not found".to_string()))?;
+
+    // The settings form always submits every field, so only validate what changed;
+    // otherwise older accounts could no longer save anything.
+    for (new, old) in [
+        (&payload.avatar_url, &current.avatar_url),
+        (&payload.banner_url, &current.banner_url),
+        (&payload.avatar_original_url, &current.avatar_original_url),
+        (&payload.banner_original_url, &current.banner_original_url),
+    ] {
+        if let Some(url) = new {
+            if !url.is_empty() && new != old && !config::is_own_image_url(url) {
+                return Err(bad_request("Images must be uploaded to Praxis".to_string()));
+            }
+        }
+    }
+
+    let safe_username = payload
+        .username
+        .as_ref()
+        .map(|u| u.trim().to_lowercase())
+        .filter(|u| *u != current.username);
 
     if let Some(new_username) = &safe_username {
-        // check if username is reserved
-        if RESERVED_USERNAMES.contains(&new_username.as_str()) {
-            return Err((StatusCode::BAD_REQUEST, "Username is reserved".to_string()));
-        }
+        validate::username(new_username).map_err(bad_request)?;
 
         // Check if username is taken by ANOTHER user
         let exists = sqlx::query!(
@@ -210,58 +232,18 @@ pub async fn update_profile(
         .bio
         .as_ref()
         // remove newlines in bio
-        .map(|s| s.replace('\n', " ").replace('\r', " "));
+        .map(|s| s.replace(['\n', '\r'], " "));
     let safe_display_name = payload.display_name.as_ref();
     let safe_location = payload.location.as_ref();
     let safe_pronouns = payload.pronouns.as_ref();
     let safe_major = payload.major.as_deref();
 
-    let safe_website = if let Some(website) = &payload.website {
-        if !website.trim().is_empty() {
-            // Check if website is reachable
-            let url_string = if website.starts_with("http") {
-                website.clone()
-            } else {
-                format!("https://{}", website)
-            };
-
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(3))
-                .build()
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            // Try HEAD request first, fall back to GET? no, just HEAD for now to be fast
-            // Actually many sites block HEAD, so maybe GET with range or just accept that "some exist but fail"
-            // Let's try HEAD.
-            let resp = client.head(&url_string).send().await;
-
-            // If HEAD fails, try GET (some servers block HEAD)
-            let exists = if resp.is_ok() {
-                true
-            } else {
-                client.get(&url_string).send().await.is_ok()
-            };
-
-            if !exists {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "Website could not be reached".to_string(),
-                ));
-            }
-            Some(website.clone())
-        } else {
-            Some(website.clone())
-        }
-    } else {
-        None
-    };
-    // We just verified reachability above in `safe_website`, so we don't need to do it again.
-    // However, `safe_website` right now holds the result.
-    // The previous code block was a bit messy with duplication.
-    // Let's just use `safe_website` which is Option<String>.
-
-    // Convert Option<String> to Option<&str> for the query
-    let safe_website = safe_website.as_deref();
+    let safe_website = payload
+        .website
+        .as_deref()
+        .map(validate::website)
+        .transpose()
+        .map_err(bad_request)?;
 
     sqlx::query!(
         r#"
@@ -311,22 +293,16 @@ pub async fn update_profile(
 
     tracing::info!("Profile updated successfully for user_id: {}", user_id);
 
-    // Check if session ID persists (in memory)
-    if let Ok(Some(check_id)) = session.get::<Uuid>("user_id").await {
-        tracing::info!(
-            "update_profile POST-UPDATE: Session still contains user_id: {}",
-            check_id
-        );
-    } else {
-        tracing::warn!("update_profile POST-UPDATE: Session LOST user_id!");
-    }
-
     Ok((StatusCode::OK, "Profile updated successfully"))
 }
 
+/// List all users. Public, so emails and account details are only included for admins.
 pub async fn get_all(
     State(pool): State<PgPool>,
+    session: Session,
 ) -> Result<Json<Vec<UserProfile>>, (StatusCode, String)> {
+    let is_admin = crate::admin::require_admin(&session, &pool).await.is_ok();
+
     let users = sqlx::query!(
         r#"
         SELECT
@@ -348,14 +324,14 @@ pub async fn get_all(
     let profiles = users
         .into_iter()
         .map(|u| {
-            let has_pw = u.email.is_some();
+            let has_pw = is_admin && u.email.is_some();
             UserProfile {
                 id: u.id,
                 username: u.username,
                 display_name: u.display_name,
-                email: u.email,
+                email: u.email.filter(|_| is_admin),
                 avatar_url: u.avatar_url,
-                role: u.role,
+                role: if is_admin { u.role } else { "user".to_string() },
                 bio: u.bio,
                 location: u.location,
                 website: u.website,
@@ -368,7 +344,7 @@ pub async fn get_all(
                 banner_crop_x: u.banner_crop_x,
                 banner_crop_y: u.banner_crop_y,
                 banner_zoom: u.banner_zoom,
-                verified: u.verified,
+                verified: u.verified.filter(|_| is_admin),
                 pronouns: u.pronouns,
                 major: u.major,
                 created_at: u.created_at,
@@ -385,27 +361,10 @@ pub async fn delete_user(
     session: Session,
     Path(target_user_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    // 1. Check if logged in
-    let user_id: Uuid = match session.get("user_id").await {
-        Ok(Some(id)) => id,
-        Ok(None) => return Err((StatusCode::UNAUTHORIZED, "Not logged in".to_string())),
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
-    };
+    crate::admin::require_admin(&session, &pool).await?;
 
-    // 2. Check if admin
-    let requester = sqlx::query!("SELECT role FROM users WHERE id = $1", user_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    match requester {
-        Some(u) if u.role == "admin" => {
-            // Proceed to delete
-        }
-        _ => return Err((StatusCode::FORBIDDEN, "Admins only".to_string())),
-    }
-
-    // 3. Delete user
+    // Delete user (log them out first, their session rows go with the account)
+    crate::session::revoke_sessions(&pool, target_user_id, None).await?;
     sqlx::query!("DELETE FROM users WHERE id = $1", target_user_id)
         .execute(&pool)
         .await
@@ -484,27 +443,9 @@ pub async fn create_test_user(
     State(pool): State<PgPool>,
     session: Session,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    // 1. Check if logged in
-    let user_id: Uuid = match session.get("user_id").await {
-        Ok(Some(id)) => id,
-        Ok(None) => return Err((StatusCode::UNAUTHORIZED, "Not logged in".to_string())),
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
-    };
+    crate::admin::require_admin(&session, &pool).await?;
 
-    // 2. Check if admin
-    let requester = sqlx::query!("SELECT role FROM users WHERE id = $1", user_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    match requester {
-        Some(u) if u.role == "admin" => {
-            // Proceed
-        }
-        _ => return Err((StatusCode::FORBIDDEN, "Admins only".to_string())),
-    }
-
-    // 3. Create Test User
+    // Create Test User
     let random_id = Uuid::new_v4();
     let username = format!("test_user_{}", &random_id.to_string()[..8]);
     let display_name = format!("Test User {}", &random_id.to_string()[..4]);

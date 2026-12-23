@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT \n                id, user_id, session_id, user_agent, ip_address, \n                last_active_at, expires_at, created_at,\n                (session_id = $2) as \"is_current?\" \n            FROM active_sessions \n            WHERE user_id = $1 \n            ORDER BY last_active_at DESC\n            ",
+  "query": "\n            SELECT \n                id, user_id, session_id, user_agent, ip_address, \n                last_active_at, expires_at, created_at,\n                (session_id = $2) as \"is_current?\" \n            FROM active_sessions \n            WHERE user_id = $1 AND expires_at > NOW()\n            ORDER BY last_active_at DESC\n            ",
   "describe": {
     "columns": [
       {
@@ -67,5 +67,5 @@
       null
     ]
   },
-  "hash": "31c21633c49295a380bc810221f1a8bdfdc6f9a7dc9dff5216373df63c4cbe53"
+  "hash": "9770c80a49dc9579bb7e57d6d9fdef80a36ea5606b75d6391580b8859ebbc8eb"
 }

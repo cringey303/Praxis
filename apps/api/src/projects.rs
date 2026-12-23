@@ -40,7 +40,12 @@ fn slugify(title: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    slug
+    // Titles like "!!!" leave nothing, and an empty slug has no page
+    if slug.is_empty() {
+        "project".to_string()
+    } else {
+        slug
+    }
 }
 
 /// List all projects with owner info (newest first)
@@ -100,7 +105,7 @@ pub async fn get_by_slug(
         JOIN users u ON p.owner_id = u.id
         WHERE u.username = $1 AND p.slug = $2
         "#,
-        username,
+        username.to_lowercase(),
         slug,
     )
     .fetch_optional(&pool)
@@ -129,6 +134,17 @@ pub async fn create(
     // Validate title is not empty
     if payload.title.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Title cannot be empty".to_string()));
+    }
+
+    if payload
+        .image_url
+        .as_deref()
+        .is_some_and(|url| !crate::config::is_own_image_url(url))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Images must be uploaded to Praxis".to_string(),
+        ));
     }
 
     // Generate slug and ensure uniqueness per owner

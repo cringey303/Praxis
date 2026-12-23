@@ -3,7 +3,8 @@
 import { useEffect, useState, FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
-import { Loader2, Camera, MapPin, Link as LinkIcon, Edit3 } from 'lucide-react';
+import { Loader2, MapPin, Link as LinkIcon, GraduationCap } from 'lucide-react';
+import { MAJORS } from '@/lib/majors';
 import { FloatingLabelInput } from '../../../components/ui/FloatingLabelInput';
 import { FloatingLabelTextarea } from '../../../components/ui/FloatingLabelTextarea';
 import { useToast } from "@/components/ui/Toast";
@@ -21,6 +22,7 @@ interface UserProfile {
     bio?: string;
     location?: string;
     pronouns?: string;
+    major?: string;
     website?: string;
     banner_url?: string;
     avatar_original_url?: string;
@@ -48,6 +50,7 @@ export default function ProfilePage() {
         bio: '',
         location: '',
         pronouns: '',
+        major: '',
         website: '',
         avatar_url: '',
         banner_url: '',
@@ -75,10 +78,6 @@ export default function ProfilePage() {
     const [initialCrop, setInitialCrop] = useState<{ x: number, y: number } | undefined>(undefined);
     const [initialZoom, setInitialZoom] = useState<number | undefined>(undefined);
 
-    useEffect(() => {
-        console.log('[Debug] originalFile state changed:', originalFile ? `${originalFile.name} (${originalFile.size})` : 'null');
-    }, [originalFile]);
-
     // Fetch user data on mount
     useEffect(() => {
         const fetchUser = async () => {
@@ -94,7 +93,6 @@ export default function ProfilePage() {
                     throw new Error('Failed to load profile');
                 }
                 const data = await res.json();
-                console.log('[Debug] fetchUser data:', data);
                 setUser(data);
                 setFormData({
                     username: data.username || '',
@@ -102,6 +100,7 @@ export default function ProfilePage() {
                     bio: data.bio || '',
                     location: data.location || '',
                     pronouns: data.pronouns || '',
+                    major: data.major || '',
                     website: data.website || '',
                     avatar_url: data.avatar_url || '',
                     banner_url: data.banner_url || '',
@@ -123,7 +122,7 @@ export default function ProfilePage() {
         };
 
         fetchUser();
-    }, [router]);
+    }, [router, showToast]);
 
     const validateField = (name: string, value: string) => {
         if (name === 'username') {
@@ -141,7 +140,6 @@ export default function ProfilePage() {
     };
 
     const saveChanges = async () => {
-        console.log('UseProfile: Saving changes', formData);
         setUpdating(true);
 
         try {
@@ -174,12 +172,10 @@ export default function ProfilePage() {
                 errorMessage = err;
             }
 
-            if (errorMessage === 'Website could not be reached') {
-                setErrors((prev) => ({ ...prev, website: 'Website could not be reached' }));
-                // Optional: show toast if you want attention, but field error is good
-                showToast('Website validation failed.', 'error');
-            } else if (errorMessage.includes("Username already taken")) {
-                setErrors((prev) => ({ ...prev, username: 'Username already taken' }));
+            if (errorMessage.includes('valid website')) {
+                setErrors((prev) => ({ ...prev, website: errorMessage }));
+            } else if (errorMessage.startsWith('Username')) {
+                setErrors((prev) => ({ ...prev, username: errorMessage }));
             } else {
                 showToast(errorMessage, 'error');
             }
@@ -192,11 +188,8 @@ export default function ProfilePage() {
         // Automatically open the cropper with the existing image if available, or just set type to allow upload
         // Prefer original image if available
         const originalKey = type === 'avatar_url' ? 'avatar_original_url' : 'banner_original_url';
-        console.log(`[Debug] Checking original for ${type}. Original Key: ${originalKey}`);
-        console.log(`[Debug] Values:`, { cropped: formData[type], original: formData[originalKey] });
 
         const existingImage = formData[originalKey] || formData[type]; // Fallback to cropped if original not found
-        console.log(`[Debug] Selected Image Source:`, existingImage);
 
         if (existingImage) {
             setImageSrc(existingImage);
@@ -214,7 +207,6 @@ export default function ProfilePage() {
             const y = formData[cropYKey] || 0;
             const zoom = formData[zoomKey] || 1;
 
-            console.log(`[Debug] Restoring crop state: x=${x}, y=${y}, zoom=${zoom}`);
             setInitialCrop({ x, y });
             setInitialZoom(zoom);
         } else {
@@ -277,7 +269,6 @@ export default function ProfilePage() {
         const file = e.target.files?.[0];
         if (!file) return;
 
-        console.log('[Debug] handleImageUpload: File selected', file.name, file.size, file.type);
 
         // Basic validation
         if (!file.type.startsWith('image/')) {
@@ -289,6 +280,8 @@ export default function ProfilePage() {
         const aspect = type === 'avatar_url' ? 1 : 3; // 3:1 for banner, 1:1 for avatar
 
         setOriginalFile(file);
+        setInitialCrop(undefined);
+        setInitialZoom(undefined);
 
         const reader = new FileReader();
         reader.addEventListener('load', () => {
@@ -302,10 +295,6 @@ export default function ProfilePage() {
     };
 
     const handleCropSave = async (croppedBlob: Blob, crop: { x: number, y: number }, zoom: number) => {
-        console.log('[Debug] handleCropSave called');
-        console.log('[Debug] cropType:', cropType);
-        console.log('[Debug] originalFile:', originalFile ? `${originalFile.name} (${originalFile.size} bytes)` : 'null');
-        console.log('[Debug] Crop State:', crop, 'Zoom:', zoom);
 
         if (!cropType) return;
 
@@ -337,7 +326,7 @@ export default function ProfilePage() {
 
 
             // 2. Upload Original Image (if new file was selected)
-            let originalUrl = undefined;
+            let originalUrl: string | undefined;
             if (originalFile) {
                 const originalFormData = new FormData();
                 originalFormData.append('file', originalFile);
@@ -353,7 +342,7 @@ export default function ProfilePage() {
                 originalUrl = dataOriginal.url;
             }
 
-            const updatePayload: any = {
+            const updatePayload = {
                 ...formData,
                 [type]: croppedUrl,
                 [cropXKey]: crop.x,
@@ -361,7 +350,6 @@ export default function ProfilePage() {
                 [zoomKey]: zoom,
             };
 
-            console.log('[Debug] Sending updatePayload:', updatePayload);
 
             if (originalUrl) {
                 updatePayload[originalInfo] = originalUrl;
@@ -379,35 +367,26 @@ export default function ProfilePage() {
 
             // Update form data and user state
             setFormData(prev => {
-                const updated = {
+                return {
                     ...prev,
                     [type]: croppedUrl,
                     [cropXKey]: crop.x,
                     [cropYKey]: crop.y,
-                    [zoomKey]: zoom
+                    [zoomKey]: zoom,
+                    ...(originalUrl ? { [originalInfo]: originalUrl } : {}),
                 };
-                if (originalUrl) {
-                    // @ts-ignore
-                    updated[originalInfo] = originalUrl;
-                }
-                return updated;
             });
 
             setUser(prev => {
                 if (!prev) return null;
-                const updated = {
+                return {
                     ...prev,
                     [type]: croppedUrl,
                     [cropXKey]: crop.x,
                     [cropYKey]: crop.y,
-                    [zoomKey]: crop.y,
-                    [zoomKey]: zoom
+                    [zoomKey]: zoom,
+                    ...(originalUrl ? { [originalInfo]: originalUrl } : {}),
                 };
-                if (originalUrl) {
-                    // @ts-ignore
-                    updated[originalInfo] = originalUrl;
-                }
-                return updated;
             });
 
             showToast('Image uploaded successfully', 'success');
@@ -427,7 +406,7 @@ export default function ProfilePage() {
         setCropType(null);
     };
 
-    const handleBlur = async (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    const handleBlur = async (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
         const { id, value } = e.target;
 
         // 1. Validate
@@ -667,6 +646,23 @@ export default function ProfilePage() {
                                                         onClick={(e) => e.stopPropagation()}
                                                     />
                                                 </div>
+
+                                                <div className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors">
+                                                    <GraduationCap className="h-4 w-4 shrink-0" />
+                                                    <select
+                                                        id="major"
+                                                        aria-label="Major"
+                                                        value={formData.major}
+                                                        onChange={(e) => setFormData({ ...formData, major: e.target.value })}
+                                                        onBlur={handleBlur}
+                                                        className="bg-transparent border-none hover:bg-secondary/30 focus:bg-secondary/30 rounded px-1 py-0.5 -ml-1.5 focus:ring-0 w-full cursor-pointer"
+                                                    >
+                                                        <option value="">Add major</option>
+                                                        {MAJORS.map((major) => (
+                                                            <option key={major} value={major}>{major}</option>
+                                                        ))}
+                                                    </select>
+                                                </div>
                                             </div>
                                         </div>
 
@@ -742,6 +738,8 @@ export default function ProfilePage() {
                 <ImageCropper
                     image={imageSrc}
                     aspect={cropAspect}
+                    initialCrop={initialCrop}
+                    initialZoom={initialZoom}
                     onCropComplete={handleCropSave}
                     onCancel={handleCropCancel}
                     onUploadSelect={handleTriggerUpload}

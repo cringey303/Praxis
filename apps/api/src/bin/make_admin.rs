@@ -14,7 +14,7 @@ async fn main() {
         eprintln!("Usage: cargo run --bin make_admin -- <username>");
         return;
     }
-    let username = &args[1];
+    let username = args[1].to_lowercase();
 
     let pool = PgPoolOptions::new()
         .connect(&database_url)
@@ -22,7 +22,7 @@ async fn main() {
         .expect("Failed to connect to DB");
 
     let result = sqlx::query("UPDATE users SET role = 'admin' WHERE username = $1")
-        .bind(username)
+        .bind(&username)
         .execute(&pool)
         .await
         .expect("Failed to update user");

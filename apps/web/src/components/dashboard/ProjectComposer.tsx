@@ -39,6 +39,7 @@ export function ProjectComposer({ onClose, onCreated }: ProjectComposerProps) {
 
     const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
+        e.target.value = ''; // so the same file can be picked again
         if (!file) return;
 
         if (!file.type.startsWith('image/')) {
@@ -208,7 +209,7 @@ export function ProjectComposer({ onClose, onCreated }: ProjectComposerProps) {
                                 />
                                 <button
                                     onClick={() => setImageUrl(null)}
-                                    className="absolute -top-2 -right-2 p-1 bg-destructive text-destructive-foreground rounded-full hover:bg-destructive/90"
+                                    className="absolute -top-2 -right-2 p-1 bg-destructive text-destructive-foreground rounded-full hover:bg-destructive/90 cursor-pointer"
                                 >
                                     <X className="w-4 h-4" />
                                 </button>

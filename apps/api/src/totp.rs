@@ -8,14 +8,48 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 use totp_rs::{Algorithm, Secret, TOTP};
 use tower_sessions::Session;
 use uuid::Uuid;
 
 const TOTP_ISSUER: &str = "Praxis";
+const BACKUP_CODE_LEN: usize = 8;
+
+// Without a limit a 6-digit code can be brute-forced. In memory, so it is per
+// API instance and resets on restart.
+const MAX_FAILED_CODES: u32 = 5;
+const LOCKOUT: Duration = Duration::from_secs(15 * 60);
+static FAILED_CODES: LazyLock<Mutex<HashMap<Uuid, (u32, Instant)>>> = LazyLock::new(Mutex::default);
+
+fn check_not_locked(user_id: Uuid) -> Result<(), (StatusCode, String)> {
+    let mut failed = FAILED_CODES.lock().unwrap();
+    failed.retain(|_, (_, last)| last.elapsed() < LOCKOUT);
+    match failed.get(&user_id) {
+        Some((count, _)) if *count >= MAX_FAILED_CODES => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many incorrect codes. Try again in 15 minutes.".to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn record_attempt(user_id: Uuid, success: bool) {
+    let mut failed = FAILED_CODES.lock().unwrap();
+    if success {
+        failed.remove(&user_id);
+    } else {
+        let entry = failed.entry(user_id).or_insert((0, Instant::now()));
+        *entry = (entry.0 + 1, Instant::now());
+    }
+}
 
 // Response types
 #[derive(Serialize)]
@@ -54,6 +88,15 @@ pub async fn setup_totp(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::UNAUTHORIZED, "Not logged in".to_string()))?;
+
+    // Setup overwrites the secret and clears `enabled`, so without this check a
+    // hijacked session could turn 2FA off without ever entering a code.
+    if has_2fa_enabled(&pool, user_id).await? {
+        return Err((
+            StatusCode::CONFLICT,
+            "2FA is already enabled. Disable it first.".to_string(),
+        ));
+    }
 
     // Get user email for TOTP label
     let user = sqlx::query!(
@@ -175,7 +218,10 @@ pub async fn disable_totp(
         .ok_or((StatusCode::UNAUTHORIZED, "Not logged in".to_string()))?;
 
     // Verify current code before disabling
-    if !verify_totp_code(&pool, user_id, &payload.code).await? {
+    check_not_locked(user_id)?;
+    let is_valid = verify_totp_code(&pool, user_id, payload.code.trim()).await?;
+    record_attempt(user_id, is_valid);
+    if !is_valid {
         return Err((StatusCode::BAD_REQUEST, "Invalid code".to_string()));
     }
 
@@ -208,49 +254,23 @@ pub async fn verify_totp(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::BAD_REQUEST, "No 2FA pending".to_string()))?;
 
-    // Try TOTP code first
-    let is_valid = verify_totp_code(&pool, pending_user_id, &payload.code).await?;
+    let code = payload.code.trim();
+    check_not_locked(pending_user_id)?;
 
-    // If not valid as TOTP, try as backup code
-    let is_valid = if is_valid {
-        true
-    } else {
-        verify_and_consume_backup_code(&pool, pending_user_id, &payload.code).await?
-    };
+    // Try TOTP code first, then fall back to a backup code
+    let is_valid = verify_totp_code(&pool, pending_user_id, code).await?
+        || (code.len() == BACKUP_CODE_LEN
+            && verify_and_consume_backup_code(&pool, pending_user_id, &code.to_uppercase())
+                .await?);
+    record_attempt(pending_user_id, is_valid);
 
     if !is_valid {
         return Err((StatusCode::UNAUTHORIZED, "Invalid code".to_string()));
     }
 
     // Complete login
-    session
-        .insert("user_id", pending_user_id.to_string())
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     session.remove::<String>("pending_2fa_user_id").await.ok();
-
-    // Create Active Session
-    session
-        .save()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    if let Some(session_id) = session.id() {
-        let expires_at = chrono::Utc::now() + chrono::Duration::hours(24);
-        crate::session::create_session(
-            &pool,
-            pending_user_id,
-            session_id.to_string(),
-            &headers,
-            Some(addr.ip().to_string()),
-            expires_at,
-        )
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to track session after 2FA: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?;
-    }
+    crate::session::log_in(&pool, &session, pending_user_id, &headers, addr).await?;
 
     Ok(Json(serde_json::json!({ "success": true })))
 }
@@ -292,7 +312,10 @@ pub async fn regenerate_backup_codes(
         .ok_or((StatusCode::UNAUTHORIZED, "Not logged in".to_string()))?;
 
     // Verify current TOTP code
-    if !verify_totp_code(&pool, user_id, &payload.code).await? {
+    check_not_locked(user_id)?;
+    let is_valid = verify_totp_code(&pool, user_id, payload.code.trim()).await?;
+    record_attempt(user_id, is_valid);
+    if !is_valid {
         return Err((StatusCode::BAD_REQUEST, "Invalid code".to_string()));
     }
 
@@ -317,7 +340,7 @@ async fn generate_backup_codes(
     let argon2 = Argon2::default();
 
     for _ in 0..10 {
-        let code: String = (0..8)
+        let code: String = (0..BACKUP_CODE_LEN)
             .map(|_| {
                 let idx = rand::random::<u8>() % 36;
                 if idx < 10 {

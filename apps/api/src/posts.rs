@@ -70,7 +70,7 @@ pub async fn list_by_user(
         WHERE u.username = $1
         ORDER BY p.created_at DESC
         "#,
-        username
+        username.to_lowercase()
     )
     .fetch_all(&pool)
     .await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -95,6 +95,17 @@ pub async fn create(
     // Validate content is not empty
     if payload.content.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Content cannot be empty".to_string()));
+    }
+
+    if payload
+        .image_url
+        .as_deref()
+        .is_some_and(|url| !crate::config::is_own_image_url(url))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Images must be uploaded to Praxis".to_string(),
+        ));
     }
 
     // Create post

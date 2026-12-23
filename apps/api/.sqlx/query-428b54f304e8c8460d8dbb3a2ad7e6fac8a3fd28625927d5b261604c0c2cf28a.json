@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT username, avatar_url, banner_url, avatar_original_url, banner_original_url\n           FROM users WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "username",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "avatar_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "banner_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "avatar_original_url",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "banner_original_url",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "428b54f304e8c8460d8dbb3a2ad7e6fac8a3fd28625927d5b261604c0c2cf28a"
+}

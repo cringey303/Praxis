@@ -1,7 +1,7 @@
 'use client';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Sidebar } from './Sidebar';
 import { getProfileImageUrl } from '@/lib/utils';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
@@ -30,15 +30,17 @@ export function NavBar({ user, isLoading = false, onLogout, isLoggingOut }: NavB
     const pathname = usePathname();
 
     // close sidebar when pathname changes
-    useEffect(() => {
+    const [lastPathname, setLastPathname] = useState(pathname);
+    if (pathname !== lastPathname) {
+        setLastPathname(pathname);
         setSidebarOpen(false);
-    }, [pathname]);
+    }
 
     const handleResendEmail = async () => {
         if (!user?.email) return;
         setResendStatus('sending');
         try {
-            const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/auth/resend-verification`, {
+            const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080'}/auth/resend-verification`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ email: user.email }),
@@ -49,7 +51,7 @@ export function NavBar({ user, isLoading = false, onLogout, isLoggingOut }: NavB
             } else {
                 setResendStatus('error');
             }
-        } catch (error) {
+        } catch {
             setResendStatus('error');
         }
     };

@@ -1,0 +1,41 @@
+# Fly.io config for the API. Setup steps: docs/deploy-fly.md
+# App names are global on Fly: if this one is taken, change it here.
+app = "joinpraxis-api"
+# Virginia. Keep the Neon database in the same area (AWS us-east-1).
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+# Non-secret settings only. Everything else goes in `fly secrets`, and a secret
+# with the same name as a value here wins.
+[env]
+  PORT = "8080"
+  RUST_LOG = "info"
+  # The first URL is used for redirects and email links
+  FRONTEND_URL = "https://www.joinpraxis.me"
+  GOOGLE_REDIRECT_URL = "https://www.joinpraxis.me/api/auth/google/callback"
+  GITHUB_REDIRECT_URL = "https://www.joinpraxis.me/api/auth/github/callback"
+  WEBAUTHN_RP_ORIGIN = "https://www.joinpraxis.me"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Always on, no cold starts. auto_start only matters if the machine has died.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+
+  # "/" doesn't touch the database. Don't point this at a route that does: it
+  # would stop Neon from sleeping and burn through its free compute hours.
+  [[http_service.checks]]
+    method = "GET"
+    path = "/"
+    grace_period = "20s"
+    interval = "30s"
+    timeout = "5s"
+
+# Run exactly one machine (deploy with --ha=false). More would cost extra, and
+# the 2FA attempt limit is kept in memory, so it isn't shared between machines.
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

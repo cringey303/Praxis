@@ -1,7 +1,7 @@
 'use client';
 
 import { useSearchParams, useRouter } from 'next/navigation';
-import { useEffect, useState, Suspense } from 'react';
+import { useEffect, useRef, useState, Suspense } from 'react';
 import Link from 'next/link';
 import { Loader2, CheckCircle2, XCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -10,19 +10,19 @@ function VerifyEmailContent() {
     const searchParams = useSearchParams();
     const router = useRouter();
     const token = searchParams.get('token');
-    const [status, setStatus] = useState<'loading' | 'success' | 'error'>('loading');
-    const [message, setMessage] = useState('');
+    const [status, setStatus] = useState<'loading' | 'success' | 'error'>(token ? 'loading' : 'error');
+    const [message, setMessage] = useState(token ? '' : 'No verification token provided.');
+
+    const submittedToken = useRef<string | null>(null);
 
     useEffect(() => {
-        if (!token) {
-            setStatus('error');
-            setMessage('No verification token provided.');
-            return;
-        }
+        // Tokens are single use, so don't submit twice when React re-runs the effect in dev
+        if (!token || submittedToken.current === token) return;
+        submittedToken.current = token;
 
         const verify = async () => {
             try {
-                const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080'}/auth/verify`, {
+                const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080'}/auth/verify-email`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ token }),
@@ -38,7 +38,7 @@ function VerifyEmailContent() {
                     setStatus('error');
                     setMessage(text || 'Verification failed. Token may be invalid or expired.');
                 }
-            } catch (err) {
+            } catch {
                 setStatus('error');
                 setMessage('An error occurred. Please try again.');
             }

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE local_auths SET password_hash = $1, password_reset_token = NULL, password_reset_expires_at = NULL, verified = TRUE, verification_token = NULL WHERE user_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e23f203ebe699df35d0ed34367cf0a193a586d1b8d265cc9220f6777f7de1a2"
+}

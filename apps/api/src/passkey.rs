@@ -341,36 +341,8 @@ pub async fn finish_authentication(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Set user session
-    session
-        .insert("user_id", stored.user_id.to_string())
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
     session.remove::<String>("passkey_auth_state").await.ok();
-
-    // Create Active Session
-    session
-        .save()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    if let Some(session_id) = session.id() {
-        let expires_at = chrono::Utc::now() + chrono::Duration::hours(24);
-        crate::session::create_session(
-            &pool,
-            stored.user_id,
-            session_id.to_string(),
-            &headers,
-            Some(addr.ip().to_string()),
-            expires_at,
-        )
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to track session after passkey auth: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?;
-    }
+    crate::session::log_in(&pool, &session, stored.user_id, &headers, addr).await?;
 
     Ok(Json(serde_json::json!({
         "success": true,

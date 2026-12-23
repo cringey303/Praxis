@@ -3,15 +3,12 @@ use argon2::{
     Argon2,
 };
 use axum::{
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{ConnectInfo, Path, State},
     http::StatusCode,
-    response::{IntoResponse, Redirect},
+    response::IntoResponse,
     Json,
 };
-use oauth2::{
-    basic::BasicClient, AuthUrl, ClientId, ClientSecret, CsrfToken, RedirectUrl, Scope,
-    TokenResponse, TokenUrl,
-};
+use crate::{config, validate};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::net::SocketAddr;
@@ -27,56 +24,10 @@ pub struct SignupRequest {
     pub display_name: String,
 }
 
-pub const RESERVED_USERNAMES: &[&str] = &[
-    "login",
-    "signup",
-    "dashboard",
-    "settings",
-    "api",
-    "profile",
-    "logout",
-    "manifest.json",
-    "robots.txt",
-    "sitemap.xml",
-    "admin",
-    "user",
-    "static",
-    "public",
-    "assets",
-    "help",
-    "about",
-    "contact",
-    "terms",
-    "privacy",
-];
-
 #[derive(Deserialize)]
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct GoogleUser {
-    pub sub: String,
-    pub email: String,
-    pub name: String,
-    pub picture: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct GithubUser {
-    pub id: i64,
-    pub email: Option<String>,
-    pub name: Option<String>,
-    pub login: String,
-    pub avatar_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AuthRequest {
-    pub code: String,
-    pub state: String,
 }
 
 #[derive(Serialize)]
@@ -139,10 +90,14 @@ pub async fn signup(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<SignupRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let bad_request = |e| (StatusCode::BAD_REQUEST, e);
+    let email = validate::email(&payload.email).map_err(bad_request)?;
+    validate::password(&payload.password).map_err(bad_request)?;
+
     // check if email already exists
     let email_exists = sqlx::query!(
-        "SELECT user_id FROM local_auths WHERE email = $1",
-        payload.email
+        "SELECT user_id FROM local_auths WHERE LOWER(email) = $1",
+        email
     )
     .fetch_optional(&pool) // returns Some(row) if found, None if not
     .await
@@ -157,11 +112,12 @@ pub async fn signup(
     // Sanitize inputs
     // We do NOT use ammonia::clean here because it HTML-encodes entities (e.g. & -> &amp;),
     // which leads to double encoding issues. React keeps us safe.
-    let safe_username = payload.username.to_lowercase();
-    let safe_display_name = &payload.display_name;
+    let safe_username = payload.username.trim().to_lowercase();
+    let safe_display_name = payload.display_name.trim();
 
-    if RESERVED_USERNAMES.contains(&safe_username.as_str()) {
-        return Err((StatusCode::BAD_REQUEST, "Username is reserved".to_string()));
+    validate::username(&safe_username).map_err(bad_request)?;
+    if safe_display_name.is_empty() {
+        return Err(bad_request("Display name is required".to_string()));
     }
 
     // check if username already exists
@@ -213,7 +169,7 @@ pub async fn signup(
     sqlx::query!(
         "INSERT INTO local_auths (user_id, email, password_hash, verification_token) VALUES ($1, $2, $3, $4)",
         user_id,
-        payload.email,
+        email,
         password_hash,
         verification_token
     )
@@ -226,8 +182,7 @@ pub async fn signup(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     // Send Verification Email via Resend
-    let frontend_url =
-        std::env::var("FRONTEND_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+    let frontend_url = config::frontend_url();
 
     let verify_link = format!("{}/verify-email?token={}", frontend_url, verification_token);
     let email_body = format!(
@@ -246,47 +201,17 @@ pub async fn signup(
     // We spawn this so it doesn't block the response, or we can await it if we want to ensure it sent.
     // Awaiting is safer for now to report errors, but might slow down signup.
     // Logging error if it fails but not failing the signup is a good middle ground.
-    if let Err(e) = send_email(&payload.email, "Verify your email", &email_body).await {
+    if let Err(e) = send_email(&email, "Verify your email", &email_body).await {
         tracing::error!(
             "Failed to send verification email to {}: {}",
-            payload.email,
+            email,
             e
         );
         // Note: User is created but email failed. They can use "Resend Verification" later.
     }
 
     // Log the user in
-    session
-        .insert("user_id", user_id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Create Active Session
-    session
-        .save()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    if let Some(session_id) = session.id() {
-        // Default expiry (e.g., 24h from now, or whatever session manager uses)
-        // ideally match session store config. For now using 24 hours.
-        let expires_at = chrono::Utc::now() + chrono::Duration::hours(24);
-
-        // This is async but not critical path for response success, but good to await
-        crate::session::create_session(
-            &pool,
-            user_id,
-            session_id.to_string(),
-            &headers,
-            Some(addr.ip().to_string()),
-            expires_at,
-        )
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to track session: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?;
-    }
+    crate::session::log_in(&pool, &session, user_id, &headers, addr).await?;
 
     tracing::info!("Signup successful for user_id: {}", user_id);
 
@@ -333,8 +258,9 @@ pub async fn resend_verification(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     // Check if user exists and is not verified
     let row = sqlx::query!(
-        "SELECT verified FROM local_auths WHERE email = $1",
-        payload.email
+        r#"SELECT user_id, email, verified FROM local_auths
+           WHERE LOWER(email) = LOWER($1) ORDER BY (email = $1) DESC LIMIT 1"#,
+        payload.email.trim()
     )
     .fetch_optional(&pool)
     .await
@@ -353,17 +279,16 @@ pub async fn resend_verification(
 
         // Update DB
         sqlx::query!(
-            "UPDATE local_auths SET verification_token = $1 WHERE email = $2",
+            "UPDATE local_auths SET verification_token = $1 WHERE user_id = $2",
             verification_token,
-            payload.email
+            record.user_id
         )
         .execute(&pool)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         // Send Email via Resend
-        let frontend_url =
-            std::env::var("FRONTEND_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+        let frontend_url = config::frontend_url();
 
         let verify_link = format!("{}/verify-email?token={}", frontend_url, verification_token);
         let email_body = format!(
@@ -377,10 +302,10 @@ pub async fn resend_verification(
             verify_link
         );
 
-        if let Err(e) = send_email(&payload.email, "Verify your email", &email_body).await {
+        if let Err(e) = send_email(&record.email, "Verify your email", &email_body).await {
             tracing::error!("Failed to resend verification email: {}", e);
             return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_GATEWAY,
                 "Failed to send email".to_string(),
             ));
         }
@@ -405,8 +330,9 @@ pub async fn login(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     // find user by email
     let user = sqlx::query!(
-        "SELECT user_id, password_hash FROM local_auths WHERE email = $1",
-        payload.email
+        r#"SELECT user_id, password_hash FROM local_auths
+           WHERE LOWER(email) = LOWER($1) ORDER BY (email = $1) DESC LIMIT 1"#,
+        payload.email.trim()
     )
     .fetch_optional(&pool)
     .await
@@ -464,33 +390,7 @@ pub async fn login(
         })));
     }
     // No 2FA - complete login directly
-    session
-        .insert("user_id", user.user_id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Create Active Session
-    session
-        .save()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    if let Some(session_id) = session.id() {
-        let expires_at = chrono::Utc::now() + chrono::Duration::hours(24);
-        crate::session::create_session(
-            &pool,
-            user.user_id,
-            session_id.to_string(),
-            &headers,
-            Some(addr.ip().to_string()),
-            expires_at,
-        )
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to track session: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?;
-    }
+    crate::session::log_in(&pool, &session, user.user_id, &headers, addr).await?;
 
     tracing::info!("Login successful for user_id: {}", user.user_id);
 
@@ -501,485 +401,10 @@ pub async fn login(
     })))
 }
 
-// google oauth handling
-fn oauth_client() -> BasicClient {
-    // read from .env
-    let client_id = std::env::var("GOOGLE_CLIENT_ID").expect("GOOGLE_CLIENT_ID must be set");
-    let client_secret =
-        std::env::var("GOOGLE_CLIENT_SECRET").expect("GOOGLE_CLIENT_SECRET must be set");
-    let redirect_url = std::env::var("GOOGLE_REDIRECT_URL").expect("Missing GOOGLE_REDIRECT_URL");
-
-    let auth_url = AuthUrl::new("https://accounts.google.com/o/oauth2/v2/auth".to_string())
-        .expect("Missing GOOGLE_AUTH_URL");
-
-    let token_url = TokenUrl::new("https://oauth2.googleapis.com/token".to_string())
-        .expect("Missing GOOGLE_TOKEN_URL");
-
-    BasicClient::new(
-        ClientId::new(client_id),
-        Some(ClientSecret::new(client_secret)),
-        auth_url,
-        Some(token_url),
-    )
-    .set_redirect_uri(RedirectUrl::new(redirect_url).expect("Missing GOOGLE_REDIRECT_URL"))
-}
-
-pub async fn google_login() -> impl IntoResponse {
-    let client = oauth_client();
-
-    // generate random csrf token and create auth URL
-    let (auth_url, _csrf_token) = client
-        .authorize_url(CsrfToken::new_random)
-        // get email and profile info
-        .add_scope(Scope::new("email".to_string()))
-        .add_scope(Scope::new("profile".to_string()))
-        .url();
-
-    Redirect::to(auth_url.as_str())
-}
-
-// google oauth callback
-pub async fn google_callback(
-    State(pool): State<PgPool>,
-    session: Session,
-    headers: axum::http::HeaderMap,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Query(query): Query<AuthRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let client = oauth_client();
-
-    // exchange code for token
-    let token = client
-        .exchange_code(oauth2::AuthorizationCode::new(query.code))
-        .request_async(oauth2::reqwest::async_http_client)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // get user info by token
-    let client = reqwest::Client::new();
-    let google_user: GoogleUser = client
-        .get("https://www.googleapis.com/oauth2/v3/userinfo")
-        .bearer_auth(token.access_token().secret())
-        .send()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .json()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Get frontend URL for redirects
-    let frontend_url =
-        std::env::var("FRONTEND_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
-    let frontend_url = frontend_url
-        .split(',')
-        .next()
-        .unwrap_or("http://localhost:3000")
-        .trim()
-        .to_string();
-
-    // Check if user is already logged in (linking flow from settings page)
-    let existing_session_user: Option<Uuid> = session
-        .get("user_id")
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Check if this Google account is already linked to a user
-    let oauth_user = sqlx::query!(
-        "SELECT user_id FROM oauth_connections WHERE provider = 'google' AND provider_id = $1",
-        google_user.sub
-    )
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let is_linking = existing_session_user.is_some();
-
-    let user_id = if let Some(existing_user_id) = existing_session_user {
-        // Linking flow: user is already logged in
-        if let Some(ref ou) = oauth_user {
-            if ou.user_id != Some(existing_user_id) {
-                // This Google account is already linked to a different user
-                return Ok(Redirect::to(&format!(
-                    "{}/settings/security?error=already_linked",
-                    frontend_url
-                )));
-            }
-        }
-        existing_user_id
-    } else if let Some(ou) = oauth_user {
-        // Login flow: found user by oauth_connection
-        ou.user_id.ok_or((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Invalid oauth connection".to_string(),
-        ))?
-    } else {
-        // Check local_auths by email
-        let local_user = sqlx::query!(
-            "SELECT user_id FROM local_auths WHERE email = $1",
-            google_user.email
-        )
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-        if let Some(lu) = local_user {
-            lu.user_id
-        } else {
-            // Create new user
-            let mut tx = pool
-                .begin()
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            let new_user_id = sqlx::query!(
-                "INSERT INTO users (username, display_name) VALUES ($1, $2) RETURNING id",
-                google_user
-                    .email
-                    .split('@')
-                    .next()
-                    .unwrap_or("user")
-                    .to_lowercase(),
-                google_user.name
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .id;
-
-            // No local_auth record for OAuth users - they can set a password later
-
-            tx.commit()
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            new_user_id
-        }
-    };
-
-    // Upsert oauth_connection
-    sqlx::query!(
-        r#"INSERT INTO oauth_connections (user_id, provider, provider_id, access_token, provider_email)
-           VALUES ($1, 'google', $2, $3, $4)
-           ON CONFLICT (provider, provider_id) DO UPDATE SET access_token = $3, provider_email = $4"#,
-        user_id,
-        google_user.sub,
-        token.access_token().secret(),
-        google_user.email
-    )
-    .execute(&pool)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to upsert oauth_connection: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    })?;
-
-    // Set session and create active session (only for login, not linking)
-    if !is_linking {
-        session
-            .insert("user_id", user_id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-        session
-            .save()
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-        if let Some(session_id) = session.id() {
-            let expires_at = chrono::Utc::now() + chrono::Duration::hours(24);
-            crate::session::create_session(
-                &pool,
-                user_id,
-                session_id.to_string(),
-                &headers,
-                Some(addr.ip().to_string()),
-                expires_at,
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!("Failed to track session: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            })?;
-        }
+pub async fn logout(State(pool): State<PgPool>, session: Session) -> impl IntoResponse {
+    if let Some(id) = session.id() {
+        let _ = crate::session::forget_session(&pool, &id.to_string()).await;
     }
-
-    if is_linking {
-        Ok(Redirect::to(&format!("{}/settings/security", frontend_url)))
-    } else {
-        Ok(Redirect::to(&format!("{}/dashboard", frontend_url)))
-    }
-}
-
-// github oauth handling
-fn github_oauth_client() -> BasicClient {
-    // read from .env
-    let client_id = std::env::var("GITHUB_CLIENT_ID").expect("GITHUB_CLIENT_ID must be set");
-    let client_secret =
-        std::env::var("GITHUB_CLIENT_SECRET").expect("GITHUB_CLIENT_SECRET must be set");
-    let redirect_url = std::env::var("GITHUB_REDIRECT_URL").expect("Missing GITHUB_REDIRECT_URL");
-
-    let auth_url = AuthUrl::new("https://github.com/login/oauth/authorize".to_string())
-        .expect("Invalid GITHUB_AUTH_URL");
-
-    let token_url = TokenUrl::new("https://github.com/login/oauth/access_token".to_string())
-        .expect("Invalid GITHUB_TOKEN_URL");
-
-    BasicClient::new(
-        ClientId::new(client_id),
-        Some(ClientSecret::new(client_secret)),
-        auth_url,
-        Some(token_url),
-    )
-    .set_redirect_uri(RedirectUrl::new(redirect_url).expect("Invalid GITHUB_REDIRECT_URL"))
-}
-
-pub async fn github_login() -> impl IntoResponse {
-    let client = github_oauth_client();
-
-    // generate random csrf token and create auth URL
-    let (auth_url, _csrf_token) = client
-        .authorize_url(CsrfToken::new_random)
-        // Request user:email scope to ensure we get the email
-        .add_scope(Scope::new("user:email".to_string()))
-        .url();
-
-    Redirect::to(auth_url.as_str())
-}
-
-pub async fn github_callback(
-    State(pool): State<PgPool>,
-    session: Session,
-    headers: axum::http::HeaderMap,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Query(query): Query<AuthRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let client = github_oauth_client();
-
-    // exchange code for token
-    let token = client
-        .exchange_code(oauth2::AuthorizationCode::new(query.code))
-        .request_async(async_http_client_logging)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to exchange code for token: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?;
-
-    // get user info from GitHub
-    let http_client = reqwest::Client::new();
-    let user_resp = http_client
-        .get("https://api.github.com/user")
-        .header("User-Agent", "praxis-app")
-        .bearer_auth(token.access_token().secret())
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to fetch user info from GitHub: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?;
-
-    let user_text = user_resp.text().await.map_err(|e| {
-        tracing::error!("Failed to get text from response: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    })?;
-
-    tracing::info!("GITHUB USER RESPONSE (Before Parse): {}", user_text);
-
-    let github_user: GithubUser = serde_json::from_str(&user_text).map_err(|e| {
-        tracing::error!(
-            "Failed to parse GitHub user: {}. RAW RESPONSE: {}",
-            e,
-            user_text
-        );
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "Failed to parse server response: {}. RAW RESPONSE: {}",
-                e, user_text
-            ),
-        )
-    })?;
-
-    // GitHub doesn't always return the email in the public profile, we might need to fetch it separately
-    // But since we asked for user:email scope, let's try to get it from the user endpoint or a separate emails endpoint if needed.
-    // Assume if it's not null it's there.
-    // If it is null, call /user/emails.
-    // For this implementation, let's add a quick fetch for emails if null.
-
-    let email = if let Some(e) = github_user.email {
-        e
-    } else {
-        #[derive(Deserialize)]
-        struct GithubEmail {
-            email: String,
-            primary: bool,
-            verified: bool,
-        }
-
-        let emails: Vec<GithubEmail> = http_client
-            .get("https://api.github.com/user/emails")
-            .header("User-Agent", "praxis-app")
-            .bearer_auth(token.access_token().secret())
-            .send()
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-        // find primary verified email, or just first one
-        emails
-            .iter()
-            .find(|e| e.primary && e.verified)
-            .or_else(|| emails.first()) // fallback to any email?
-            .map(|e| e.email.clone())
-            .ok_or((
-                StatusCode::BAD_REQUEST,
-                "No email found for GitHub user".to_string(),
-            ))?
-    };
-
-    // Get frontend URL for redirects
-    let frontend_url =
-        std::env::var("FRONTEND_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
-    let frontend_url = frontend_url
-        .split(',')
-        .next()
-        .unwrap_or("http://localhost:3000")
-        .trim()
-        .to_string();
-
-    // Check if user is already logged in (linking flow from settings page)
-    let existing_session_user: Option<Uuid> = session
-        .get("user_id")
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Check if this GitHub account is already linked to a user
-    let github_provider_id = github_user.id.to_string();
-    let oauth_user = sqlx::query!(
-        "SELECT user_id FROM oauth_connections WHERE provider = 'github' AND provider_id = $1",
-        github_provider_id
-    )
-    .fetch_optional(&pool)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let is_linking = existing_session_user.is_some();
-
-    let user_id = if let Some(existing_user_id) = existing_session_user {
-        // Linking flow: user is already logged in
-        if let Some(ref ou) = oauth_user {
-            if ou.user_id != Some(existing_user_id) {
-                // This GitHub account is already linked to a different user
-                return Ok(Redirect::to(&format!(
-                    "{}/settings/security?error=already_linked",
-                    frontend_url
-                )));
-            }
-        }
-        existing_user_id
-    } else if let Some(ou) = oauth_user {
-        // Login flow: found user by oauth_connection
-        ou.user_id.ok_or((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Invalid oauth connection".to_string(),
-        ))?
-    } else {
-        // Check local_auths by email
-        let local_user = sqlx::query!("SELECT user_id FROM local_auths WHERE email = $1", email)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-        if let Some(lu) = local_user {
-            lu.user_id
-        } else {
-            // Create new user
-            let mut tx = pool
-                .begin()
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            let display_name = github_user
-                .name
-                .unwrap_or_else(|| github_user.login.clone());
-
-            let new_user_id = sqlx::query!(
-                "INSERT INTO users (username, display_name) VALUES ($1, $2) RETURNING id",
-                github_user.login.to_lowercase(),
-                display_name
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .id;
-
-            // No local_auth record for OAuth users - they can set a password later
-
-            tx.commit()
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            new_user_id
-        }
-    };
-
-    // Upsert oauth_connection
-    sqlx::query!(
-        r#"INSERT INTO oauth_connections (user_id, provider, provider_id, access_token, provider_email)
-           VALUES ($1, 'github', $2, $3, $4)
-           ON CONFLICT (provider, provider_id) DO UPDATE SET access_token = $3, provider_email = $4"#,
-        user_id,
-        github_provider_id,
-        token.access_token().secret(),
-        email
-    )
-    .execute(&pool)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to upsert oauth_connection: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    })?;
-
-    // Set session and create active session (only for login, not linking)
-    if !is_linking {
-        session
-            .insert("user_id", user_id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-        session
-            .save()
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-        if let Some(session_id) = session.id() {
-            let expires_at = chrono::Utc::now() + chrono::Duration::hours(24);
-            crate::session::create_session(
-                &pool,
-                user_id,
-                session_id.to_string(),
-                &headers,
-                Some(addr.ip().to_string()),
-                expires_at,
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!("Failed to track session: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            })?;
-        }
-    }
-
-    if is_linking {
-        Ok(Redirect::to(&format!("{}/settings/security", frontend_url)))
-    } else {
-        Ok(Redirect::to(&format!("{}/dashboard", frontend_url)))
-    }
-}
-
-pub async fn logout(session: Session) -> impl IntoResponse {
     let _ = session.delete().await;
     Ok::<_, (StatusCode, String)>((StatusCode::OK, "Logged out successfully".to_string()))
 }
@@ -1030,13 +455,7 @@ pub async fn change_password(
             )
         })?;
 
-    // Validate new password (minimum length)
-    if payload.new_password.len() < 6 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "New password must be at least 6 characters".to_string(),
-        ));
-    }
+    validate::password(&payload.new_password).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     // Check if new password is the same as current password
     if payload.new_password == payload.current_password {
@@ -1063,6 +482,10 @@ pub async fn change_password(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    // Anyone who got in with the old password should be kicked out
+    let current = session.id().map(|id| id.to_string());
+    crate::session::revoke_sessions(&pool, user_id, current).await?;
+
     tracing::info!("Password changed for user_id: {}", user_id);
 
     Ok((StatusCode::OK, "Password changed successfully".to_string()))
@@ -1079,8 +502,9 @@ pub async fn forgot_password(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     // Check if user exists
     let user = sqlx::query!(
-        "SELECT user_id FROM local_auths WHERE email = $1",
-        payload.email
+        r#"SELECT user_id, email FROM local_auths
+           WHERE LOWER(email) = LOWER($1) ORDER BY (email = $1) DESC LIMIT 1"#,
+        payload.email.trim()
     )
     .fetch_optional(&pool)
     .await
@@ -1102,8 +526,7 @@ pub async fn forgot_password(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         // Send Email
-        let frontend_url =
-            std::env::var("FRONTEND_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+        let frontend_url = config::frontend_url();
 
         let reset_link = format!("{}/reset-password?token={}", frontend_url, reset_token);
         let email_body = format!(
@@ -1119,10 +542,10 @@ pub async fn forgot_password(
             reset_link
         );
 
-        if let Err(e) = send_email(&payload.email, "Reset your password", &email_body).await {
+        if let Err(e) = send_email(&u.email, "Reset your password", &email_body).await {
             tracing::error!("Failed to send reset password email: {}", e);
             return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_GATEWAY,
                 "Failed to send email".to_string(),
             ));
         }
@@ -1176,13 +599,7 @@ pub async fn reset_password(
         return Err((StatusCode::BAD_REQUEST, "Invalid token state".to_string()));
     }
 
-    // Validate new password
-    if payload.new_password.len() < 6 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Password must be at least 6 characters".to_string(),
-        ));
-    }
+    validate::password(&payload.new_password).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     // Hash new password
     let salt = SaltString::generate(&mut OsRng);
@@ -1191,7 +608,8 @@ pub async fn reset_password(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .to_string();
 
-    // Update password and clear token
+    // Update password and clear token. Opening the emailed link also proves the
+    // address is theirs, so mark it verified.
     // Using a transaction to be safe
     let mut tx = pool
         .begin()
@@ -1199,7 +617,7 @@ pub async fn reset_password(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     sqlx::query!(
-        "UPDATE local_auths SET password_hash = $1, password_reset_token = NULL, password_reset_expires_at = NULL WHERE user_id = $2",
+        "UPDATE local_auths SET password_hash = $1, password_reset_token = NULL, password_reset_expires_at = NULL, verified = TRUE, verification_token = NULL WHERE user_id = $2",
         password_hash,
         record.user_id
     )
@@ -1210,6 +628,8 @@ pub async fn reset_password(
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    crate::session::revoke_sessions(&pool, record.user_id, None).await?;
 
     Ok((
         StatusCode::OK,
@@ -1252,10 +672,12 @@ pub async fn set_password(
         ));
     }
 
+    let email = validate::email(&payload.email).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
     // Check email isn't already used
     let email_exists = sqlx::query!(
-        "SELECT user_id FROM local_auths WHERE email = $1",
-        payload.email
+        "SELECT user_id FROM local_auths WHERE LOWER(email) = $1",
+        email
     )
     .fetch_optional(&pool)
     .await
@@ -1265,13 +687,7 @@ pub async fn set_password(
         return Err((StatusCode::BAD_REQUEST, "Email already in use".to_string()));
     }
 
-    // Validate new password
-    if payload.new_password.len() < 6 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Password must be at least 6 characters".to_string(),
-        ));
-    }
+    validate::password(&payload.new_password).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     // Hash new password
     let salt = SaltString::generate(&mut OsRng);
@@ -1284,7 +700,7 @@ pub async fn set_password(
     sqlx::query!(
         "INSERT INTO local_auths (user_id, email, password_hash) VALUES ($1, $2, $3)",
         user_id,
-        payload.email,
+        email,
         password_hash
     )
     .execute(&pool)
@@ -1294,45 +710,6 @@ pub async fn set_password(
     tracing::info!("Password set for OAuth user_id: {}", user_id);
 
     Ok((StatusCode::OK, "Password set successfully".to_string()))
-}
-
-async fn async_http_client_logging(
-    request: oauth2::HttpRequest,
-) -> Result<oauth2::HttpResponse, reqwest::Error> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-
-    let url = request.url.to_string();
-    tracing::error!("OAUTH2 TOKEN REQUEST URL: {}", url);
-
-    let mut request_builder = client
-        .request(request.method.clone(), request.url.clone())
-        .body(request.body.clone());
-
-    for (name, value) in &request.headers {
-        request_builder = request_builder.header(name, value);
-    }
-
-    let request = request_builder.build().map_err(|e| {
-        tracing::error!("Failed to build request: {}", e);
-        e
-    })?;
-    let response = client.execute(request).await?;
-
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = response.bytes().await?;
-
-    tracing::error!("OAUTH2 TOKEN RESPONSE STATUS: {}", status);
-    let body_text = String::from_utf8_lossy(&body);
-    tracing::error!("OAUTH2 TOKEN RESPONSE BODY: {}", body_text);
-
-    Ok(oauth2::HttpResponse {
-        status_code: status,
-        headers,
-        body: body.to_vec(),
-    })
 }
 
 // --- Linked Accounts ---

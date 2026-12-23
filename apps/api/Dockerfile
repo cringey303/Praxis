@@ -1,5 +1,5 @@
 # Builder stage
-FROM rust:1.91-slim-bookworm as builder
+FROM rust:1.91-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -10,11 +10,13 @@ RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/li
 ENV SQLX_OFFLINE=true
 
 # Copy manifest and lock file
+# (Cargo.lock here is a copy of the repo root one: after changing dependencies,
+# run `cp Cargo.lock apps/api/Cargo.lock` from the repo root)
 COPY Cargo.toml Cargo.lock ./
 
 # Create dummy src/main.rs to cache dependencies
 RUN mkdir src && echo "fn main() {}" > src/main.rs
-RUN cargo build --release
+RUN cargo build --release --locked
 RUN rm src/main.rs
 
 # Copy source code
@@ -23,7 +25,7 @@ COPY . .
 # Build the actual application
 # We touch the main file to force a rebuild
 RUN touch src/main.rs
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # Runtime stage
 FROM debian:bookworm-slim

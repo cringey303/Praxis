@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO oauth_connections (user_id, provider, provider_id, access_token, provider_email)\n           VALUES ($1, $2, $3, $4, $5)\n           ON CONFLICT (provider, provider_id) DO UPDATE SET access_token = $4, provider_email = $5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "39b071537fe54c46776d8256b7572a1ccc826de9c863a9788333b305c0159f52"
+}
