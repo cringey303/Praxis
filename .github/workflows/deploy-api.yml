@@ -1,0 +1,62 @@
+# Tests the API, then deploys it to Fly.io when API changes land on main.
+# Pull requests only run the tests. The website deploys separately, on Vercel.
+name: API
+
+on:
+  push:
+    branches: [main]
+    paths: &api_paths
+      - "apps/api/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/deploy-api.yml"
+  pull_request:
+    paths: *api_paths
+  # "Run workflow" button on GitHub's Actions tab
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SQLX_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the two lockfiles match
+        run: |
+          cmp Cargo.lock apps/api/Cargo.lock || {
+            echo "::error::Run 'cp Cargo.lock apps/api/Cargo.lock' and commit it"
+            exit 1
+          }
+      # Same Rust version as apps/api/Dockerfile
+      - run: rustup toolchain install 1.91 --profile minimal && rustup default 1.91
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked -p api
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # One deploy at a time, and never cancel one halfway
+    concurrency:
+      group: deploy-api
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
+        with:
+          version: 0.5.28
+      # --ha=false keeps it to one machine (see fly.toml)
+      - run: flyctl deploy --remote-only --ha=false
+        working-directory: apps/api
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

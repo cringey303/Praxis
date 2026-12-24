@@ -129,8 +129,12 @@ DATABASE_URL="NEON_URL" cargo run --bin make_admin -- your_username
 
 ## Day to day
 
-- Deploy API changes: `fly deploy --ha=false` from `apps/api`. Pushing to GitHub
-  does not deploy the API.
+- API changes deploy by themselves: pushing them to `main` runs
+  `.github/workflows/deploy-api.yml`, which tests the API and then deploys it.
+  To deploy by hand, run `fly deploy --ha=false` from `apps/api`.
+- The workflow uses the `FLY_API_TOKEN` secret in the GitHub repo, which lasts a
+  year. To replace it, run this from the repo root:
+  `fly tokens create deploy -a joinpraxis-api -n github-actions -x 8760h | gh secret set FLY_API_TOKEN`
 - Logs: `fly logs`
 - After changing Rust dependencies, run `cp Cargo.lock apps/api/Cargo.lock` from
   the repo root, or the image build stops with a lockfile error.
